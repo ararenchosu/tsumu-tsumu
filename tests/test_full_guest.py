@@ -189,5 +189,89 @@ class ModalValidationTests(unittest.IsolatedAsyncioTestCase):
         run.assert_not_called()
 
 
+class DmDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def make_th_and_dm(self):
+        th = Mock()
+        th.send = AsyncMock(return_value=Mock(edit=AsyncMock()))
+        dm = Mock()
+        dm.send = AsyncMock(return_value=Mock(edit=AsyncMock()))
+        user = Mock(id=1)
+        user.create_dm = AsyncMock(return_value=dm)
+        return th, dm, user
+
+    async def test_progress_and_txt_go_to_dm_not_ticket(self):
+        th, dm, user = self.make_th_and_dm()
+        with patch.object(tsum_bot, "_full_guest_one",
+                          return_value={"ok": True, "nid": "N1", "npw": "P1"}), \
+             patch.object(tsum_bot, "_unique_game_proxy", return_value=None), \
+             patch.object(tsum_bot, "_job_start"), patch.object(tsum_bot, "_job_end"):
+            done = await tsum_bot._run_full_guest_batch(th, user, 2, False, False)
+        self.assertEqual(len(done), 2)
+        file_calls = [c for c in dm.send.call_args_list if "file" in c.kwargs]
+        self.assertEqual(len(file_calls), 1)
+        self.assertFalse(any("file" in c.kwargs for c in th.send.call_args_list))
+
+    async def test_closed_dm_falls_back_to_ticket(self):
+        th, dm, user = self.make_th_and_dm()
+        user.create_dm = AsyncMock(side_effect=Exception("closed"))
+        with patch.object(tsum_bot, "_full_guest_one",
+                          return_value={"ok": True, "nid": "N1", "npw": "P1"}), \
+             patch.object(tsum_bot, "_unique_game_proxy", return_value=None), \
+             patch.object(tsum_bot, "_job_start"), patch.object(tsum_bot, "_job_end"):
+            await tsum_bot._run_full_guest_batch(th, user, 1, False, False)
+        self.assertTrue(any("file" in c.kwargs for c in th.send.call_args_list))
+        dm.send.assert_not_called()
+
+    async def test_infinite_run_stops_after_current_account_when_stop_pressed(self):
+        th, dm, user = self.make_th_and_dm()
+        stop_state = {"stop": False}
+        calls = {"n": 0}
+
+        def one(proxy, do_box, do_premium):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                stop_state["stop"] = True      # 3件目の作成中にストップが押された想定
+            return {"ok": True, "nid": f"N{calls['n']}", "npw": "P"}
+
+        with patch.object(tsum_bot, "_full_guest_one", side_effect=one), \
+             patch.object(tsum_bot, "_unique_game_proxy", return_value=None), \
+             patch.object(tsum_bot, "_job_start"), patch.object(tsum_bot, "_job_end"):
+            done = await tsum_bot._run_full_guest_batch(th, user, None, False, False, stop_state=stop_state)
+        self.assertEqual(len(done), 3)           # 作成中だった分は完了させてから止まる
+        self.assertEqual(calls["n"], 3)
+        txt_call = [c for c in dm.send.call_args_list if "file" in c.kwargs][0]
+        txt = txt_call.kwargs["file"].fp.getvalue().decode("utf-8-sig")
+        self.assertIn("完了: 3件 / 依頼: 無限", txt)
+
+    async def test_stop_button_sets_flag_and_disables_itself(self):
+        state = {"stop": False}
+        view = tsum_bot.FullGuestStopView(state)
+        interaction = Mock()
+        interaction.response.edit_message = AsyncMock()
+        await view.stop_run.callback(interaction)
+        self.assertTrue(state["stop"])
+        self.assertTrue(view.stop_run.disabled)
+
+    async def test_infinite_button_refused_for_general_user(self):
+        panel = tsum_bot.FullGuestCountPanelView()
+        interaction = Mock()
+        interaction.response.send_message = AsyncMock()
+        with patch.object(tsum_bot, "deny_unlicensed", new_callable=AsyncMock, return_value=False), \
+             patch.object(tsum_bot, "is_privileged_user", return_value=False), \
+             patch.object(tsum_bot, "run_full_guest_request", new_callable=AsyncMock) as run:
+            await panel.infinite.callback(interaction)
+        run.assert_not_called()
+        self.assertTrue(interaction.response.send_message.called)
+
+    async def test_infinite_button_runs_for_privileged_user(self):
+        panel = tsum_bot.FullGuestCountPanelView()
+        interaction = Mock()
+        with patch.object(tsum_bot, "deny_unlicensed", new_callable=AsyncMock, return_value=False), \
+             patch.object(tsum_bot, "is_privileged_user", return_value=True), \
+             patch.object(tsum_bot, "run_full_guest_request", new_callable=AsyncMock) as run:
+            await panel.infinite.callback(interaction)
+        run.assert_awaited_once_with(interaction, None)
+
+
 if __name__ == "__main__":
     unittest.main()

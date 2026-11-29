@@ -1385,6 +1385,10 @@ class TsumBot(commands.Bot):
         except Exception:
             pass
         try:
+            self.add_view(FullGuestCountPanelView())
+        except Exception:
+            pass
+        try:
             self.loop.create_task(_rental_expiry_watcher())
         except Exception as _e:
             print(f"[setup] 貸し出し期限 worker 起動失敗: {_e}")
@@ -4654,7 +4658,7 @@ def full_guest_txt(done_rows, applied, requested):
         "ツムツム 全適応ゲストアカウント 引き継ぎ情報",
         f"作成日時: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         f"適用内容: {' / '.join(applied)}",
-        f"完了: {len(done_rows)}件 / 依頼: {requested}件",
+        f"完了: {len(done_rows)}件 / 依頼: {'無限' if requested is None else f'{requested}件'}",
         "",
     ]
     for i, row in enumerate(done_rows, 1):
@@ -4663,40 +4667,106 @@ def full_guest_txt(done_rows, applied, requested):
 
 
 def _full_guest_progress_embed(total, done, failed, state, applied):
+    tot = "∞" if total is None else f"{total}"
     return discord.Embed(
         title="全適応ゲスト垢作成",
         description=(f"適用: {' / '.join(applied)}\n"
-                     f"進行: {done + failed}/{total}件（完了 {done} / 失敗 {failed}）\n"
+                     f"進行: {done + failed}/{tot}件（完了 {done} / 失敗 {failed}）\n"
                      f"状態: {state}"),
         color=0x3498db)
 
 
-async def _full_guest_edit(msg, total, done, failed, state, applied):
+async def _full_guest_edit(msg, total, done, failed, state, applied, *, view=None, remove_view=False):
     if msg is None:
         return
+    kw = {"embed": _full_guest_progress_embed(total, done, failed, state, applied)}
+    if remove_view:
+        kw["view"] = None
+    elif view is not None:
+        kw["view"] = view
     try:
-        await msg.edit(embed=_full_guest_progress_embed(total, done, failed, state, applied))
+        await msg.edit(**kw)
     except Exception as e:
         _dbg(f"[full_guest] 進行表示の更新に失敗: {type(e).__name__}")
 
 
-async def _run_full_guest_batch(th, user, count, do_box, do_premium):
-    """count 件を順に作り、完了分を txt で送る。"""
+async def _full_guest_dm(user):
+    """依頼者のDMを開く。閉じている等で開けなければ None。"""
+    try:
+        return await user.create_dm()
+    except Exception as e:
+        print(f"[full_guest] DMを開けません: {type(e).__name__}")
+        return None
+
+
+async def _full_guest_send(dm, th, **kw):
+    """DMに送る。DMが受け付けられなければチケットに送る（進捗を取りこぼさないため）。"""
+    if dm is not None:
+        try:
+            return await dm.send(**kw)
+        except Exception as e:
+            print(f"[full_guest] DM送信に失敗、チケットへ送ります: {type(e).__name__}")
+    return await th.send(**kw)
+
+
+async def _full_guest_send_file(dm, th, embed, txt, fname):
+    def _file():
+        # 送信が失敗すると File は使い切りになるので、送るたびに作り直す
+        return discord.File(io.BytesIO(txt.encode("utf-8-sig")), filename=fname)
+    if dm is not None:
+        try:
+            await dm.send(embed=embed, file=_file())
+            return
+        except Exception as e:
+            print(f"[full_guest] DMへのtxt送信に失敗、チケットへ送ります: {type(e).__name__}")
+    await th.send(embed=embed, file=_file())
+
+
+class FullGuestStopView(discord.ui.View):
+    """無限作成の進捗embに付くストップ。押すと、作成中の1件が終わった後に止まる。"""
+
+    def __init__(self, state):
+        super().__init__(timeout=None)
+        self.state = state
+
+    @discord.ui.button(label="ストップ", style=discord.ButtonStyle.danger)
+    async def stop_run(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.state["stop"] = True
+        button.disabled = True
+        await interaction.response.edit_message(view=self)
+
+
+async def _run_full_guest_batch(th, user, count, do_box, do_premium, stop_state=None):
+    """count 件を順に作り、完了分を txt にして DM に送る。count=None は無限（ストップで停止）。
+    進捗は DM に出す（DM が開けない場合はチケットに出す）。"""
     loop = asyncio.get_running_loop()
     applied = full_guest_applied_labels(do_box, do_premium)
+    infinite = count is None
+    if stop_state is None:
+        stop_state = {"stop": False}
+    stop_view = FullGuestStopView(stop_state) if infinite else None
+
+    dm = await _full_guest_dm(user)
+    if dm is None:
+        await th.send(embed=notice_embed("DMを受け取れない設定のため、進捗と結果をこのチケットに送ります。"))
+
     job_id = _job_key(th, user)
-    _job_start(job_id, th, user, {"full_guest": count})
+    _job_start(job_id, th, user, {"full_guest": count or 0})
     progress = None
     try:
-        progress = await th.send(embed=_full_guest_progress_embed(count, 0, 0, "準備中", applied))
+        progress = await _full_guest_send(
+            dm, th, embed=_full_guest_progress_embed(count, 0, 0, "準備中", applied), view=stop_view)
     except Exception as e:
         print(f"[full_guest] 進行表示の送信に失敗: {type(e).__name__}")
 
     done_rows, failed, consec, last_err = [], 0, 0, ""
+    i = 0
     try:
-        for _i in range(count):
+        while count is None or i < count:
+            if stop_state["stop"]:
+                break
             await _full_guest_edit(progress, count, len(done_rows), failed,
-                                   f"作成中 {_i + 1}/{count}", applied)
+                                   f"作成中 {i + 1}/{'∞' if infinite else count}", applied, view=stop_view)
             proxy = await loop.run_in_executor(None, _unique_game_proxy)
             try:
                 res = await loop.run_in_executor(
@@ -4711,47 +4781,48 @@ async def _run_full_guest_batch(th, user, count, do_box, do_premium):
                 failed += 1
                 consec += 1
                 last_err = f"{res.get('step')}（{res.get('error')}）"
-                print(f"[full_guest] {_i + 1}/{count} 失敗: {last_err}", flush=True)
+                print(f"[full_guest] {i + 1}件目 失敗: {last_err}", flush=True)
+            i += 1
             if consec >= FULL_GUEST_FAIL_STOP:
                 break
     finally:
         _job_end(job_id)
 
     attempted = len(done_rows) + failed
-    stopped = attempted < count
-    await _full_guest_edit(progress, count, len(done_rows), failed,
-                           "中止（連続失敗のため残りを取りやめ）" if stopped else "完了", applied)
+    if stop_state["stop"]:
+        end_state = "ストップにより停止（作成中の分は完了）"
+    elif consec >= FULL_GUEST_FAIL_STOP:
+        end_state = f"連続{FULL_GUEST_FAIL_STOP}件失敗のため中止"
+    else:
+        end_state = "完了"
+    await _full_guest_edit(progress, count, len(done_rows), failed, end_state, applied, remove_view=True)
 
-    summary = [f"完了 {len(done_rows)}件 / 依頼 {count}件"]
+    requested_txt = "無限" if infinite else f"{count}件"
+    summary = [f"完了 {len(done_rows)}件 / 作成 {attempted}件（依頼: {requested_txt}）"]
     if failed:
         summary.append(f"失敗 {failed}件（最後の失敗: {last_err}）")
-    if stopped:
-        summary.append(f"連続で{FULL_GUEST_FAIL_STOP}件失敗したため、残り{count - attempted}件は作成しませんでした。")
+    if consec >= FULL_GUEST_FAIL_STOP:
+        summary.append(f"連続で{FULL_GUEST_FAIL_STOP}件失敗したため中止しました。")
 
     if not done_rows:
-        await th.send(embed=notice_embed("完了したアカウントはありませんでした。\n" + "\n".join(summary)))
+        await _full_guest_send(dm, th, embed=notice_embed(
+            "完了したアカウントはありませんでした。\n" + "\n".join(summary)))
         return done_rows
 
     txt = full_guest_txt(done_rows, applied, count)
     fname = f"full_guest_{time.strftime('%Y%m%d_%H%M%S')}.txt"
-    # BOM 付き UTF-8 にして、Windows のメモ帳でも日本語が崩れないようにする
-    file = discord.File(io.BytesIO(txt.encode("utf-8-sig")), filename=fname)
     try:
-        await th.send(
-            embed=discord.Embed(
+        await _full_guest_send_file(
+            dm, th,
+            discord.Embed(
                 title="全適応ゲスト垢作成が完了しました",
                 description=("\n".join(summary) + "\n\n添付の txt が引き継ぎ情報です。"
                              "ゲームの『設定 → 引き継ぎ』から使ってください。必ず控えてください。"),
                 color=0x2ecc71),
-            file=file)
+            txt, fname)
     except Exception as e:
         print(f"[full_guest] 結果ファイルの送信に失敗: {type(e).__name__}: {str(e)[:150]} "
               f"(引き継ぎ情報は tsum_guest_transfers.json に保存済み)", flush=True)
-        try:
-            await th.send(embed=notice_embed(
-                "引き継ぎ情報ファイルの送信に失敗しました。オーナーにご連絡ください（記録は保存済みです）。"))
-        except Exception:
-            pass
     return done_rows
 
 
@@ -4810,6 +4881,7 @@ async def _ask_full_guest_choice(th, owner_id, title, detail):
 
 
 async def run_full_guest_request(interaction: discord.Interaction, count):
+    """count=None は無限作成（権限所持者のみ）。"""
     if interaction.guild is None:
         try:
             await interaction.response.send_message(
@@ -4817,14 +4889,23 @@ async def run_full_guest_request(interaction: discord.Interaction, count):
         except Exception:
             pass
         return False
+    if count is None and not is_privileged_user(interaction.user):
+        try:
+            await interaction.response.send_message(
+                embed=notice_embed("無限作成は権限所持者のみ利用できます。"), ephemeral=True)
+        except Exception:
+            pass
+        return False
     await _safe_defer(interaction)
     th = await open_ticket(interaction, "全適応ゲスト")
     await interaction.followup.send(f"チケット作成: {ticket_link(th)}", ephemeral=True)
+    count_text = "無限（DMのストップボタンで停止）" if count is None else f"{count}件"
     await th.send(
         embed=discord.Embed(
             title="全適応ゲスト垢作成",
-            description=(f"作成件数: **{count}件**\n"
-                         "適用: コインMAX → プレイヤーレベルMAX（任意でセレクトBOX・プレミアムBOX完売）"),
+            description=(f"作成件数: **{count_text}**\n"
+                         "適用: コインMAX → プレイヤーレベルMAX（任意でセレクトBOX・プレミアムBOX完売）\n"
+                         "進捗と引き継ぎ txt は DM に送ります。"),
             color=0x2fd4ff),
         view=TicketView(interaction.user.id))
 
@@ -4881,6 +4962,31 @@ class FullGuestPanelView(discord.ui.View):
         await interaction.response.send_modal(FullGuestCountModal(is_privileged_user(interaction.user)))
 
 
+class FullGuestCountPanelView(discord.ui.View):
+    """無限作成も選べるパネル（/全適応垢無制限作成パネル設置）。"""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="個数を入力して作成", style=discord.ButtonStyle.primary,
+                       custom_id="tsum_full_guest_count_input")
+    async def by_count(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await deny_unlicensed(interaction):
+            return
+        await interaction.response.send_modal(FullGuestCountModal(is_privileged_user(interaction.user)))
+
+    @discord.ui.button(label="無限に作成（権限所持者）", style=discord.ButtonStyle.danger,
+                       custom_id="tsum_full_guest_infinite")
+    async def infinite(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await deny_unlicensed(interaction):
+            return
+        if not is_privileged_user(interaction.user):
+            await interaction.response.send_message(
+                embed=notice_embed("無限作成は権限所持者のみ利用できます。"), ephemeral=True)
+            return
+        await run_full_guest_request(interaction, None)
+
+
 def _full_guest_panel_embed():
     return discord.Embed(
         title="全適応ゲスト垢作成",
@@ -4891,7 +4997,17 @@ def _full_guest_panel_embed():
                      "・（任意）セレクトBOX完売\n"
                      "・（任意）プレミアムBOX完売\n\n"
                      f"**作成件数**\n一度に{FULL_GUEST_GENERAL_LIMIT}件まで\n\n"
-                     "完了したアカウントの引き継ぎ情報は txt ファイルでお送りします。"),
+                     "進捗と引き継ぎ txt は DM でお送りします。"),
+        color=0x9b59b6)
+
+
+def _full_guest_count_panel_embed():
+    return discord.Embed(
+        title="全適応ゲスト垢作成（件数指定・無限）",
+        description=("新規ゲストアカウントを全適応して引き継ぎ情報を発行します。\n\n"
+                     f"・**個数を入力して作成**: 一度に{FULL_GUEST_GENERAL_LIMIT}件まで（権限所持者は無制限）\n"
+                     "・**無限に作成**: 権限所持者のみ。DMの進捗にあるストップボタンで止めるまで作り続けます。\n\n"
+                     "進捗と引き継ぎ txt は DM でお送りします。"),
         color=0x9b59b6)
 
 
@@ -5008,6 +5124,11 @@ async def slash_menu_redisplay(interaction: discord.Interaction):
 @bot.tree.command(name="全適応パネル設置", description="全適応ゲスト垢作成パネルを設置します")
 async def slash_full_guest_panel(interaction: discord.Interaction):
     await interaction.response.send_message(embed=_full_guest_panel_embed(), view=FullGuestPanelView())
+
+
+@bot.tree.command(name="全適応垢無制限作成パネル設置", description="個数指定・無限作成も選べる全適応ゲスト垢パネルを設置します")
+async def slash_full_guest_count_panel(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_full_guest_count_panel_embed(), view=FullGuestCountPanelView())
 
 
 @bot.tree.command(name="料金読込", description="bot_config.jsonの料金変更を読み込みます")
