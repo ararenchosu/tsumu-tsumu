@@ -1381,6 +1381,10 @@ class TsumBot(commands.Bot):
         except Exception:
             pass
         try:
+            self.add_view(FullGuestPanelView())
+        except Exception:
+            pass
+        try:
             self.loop.create_task(_rental_expiry_watcher())
         except Exception as _e:
             print(f"[setup] 貸し出し期限 worker 起動失敗: {_e}")
@@ -4540,6 +4544,357 @@ async def send_guest_retry_prompt(channel, owner_id, action, val, amount):
         print("[ticket] guest retry prompt skipped: channel unavailable")
 
 
+# ----------------------------------------------------------------------------
+# 全適応ゲスト垢作成パネル
+#   新規ゲストを作り、コインMAX → プレイヤーレベルMAX を入れる。
+#   任意でセレクトBOX完売 / プレミアムBOX完売も入れ、引き継ぎ情報を txt にまとめて送る。
+#   一般ユーザーは1回の依頼で FULL_GUEST_GENERAL_LIMIT 件まで。
+#   権限所持者（bot のオーナー・allowed_user_ids）は件数無制限。
+# ----------------------------------------------------------------------------
+FULL_GUEST_GENERAL_LIMIT = 10
+FULL_GUEST_COIN = MAX_PRESETS["coin_max"][1]
+FULL_GUEST_EXP = MAX_PRESETS["level_max"][1]
+FULL_GUEST_FAIL_STOP = 3            # 連続でこの件数失敗したら残りを中止（回線・認証の不調を疑う）
+FULL_GUEST_QUESTION_TIMEOUT = 600   # 質問ボタンの有効時間（秒）
+
+
+def is_privileged_user(user):
+    """権限所持者 = bot のオーナー・allowed_user_ids。
+    サーバーの管理者権限だけでは無制限にしない（他サーバーの管理者まで広がるため）。"""
+    return is_bot_owner(user)
+
+
+def full_guest_limit_error(count, privileged):
+    """件数を受け付けられるか。OKなら None、ダメならエラー文を返す。"""
+    if count < 1:
+        return "作成件数は1件以上で入力してください。"
+    if not privileged and count > FULL_GUEST_GENERAL_LIMIT:
+        return f"一度に作成できるのは{FULL_GUEST_GENERAL_LIMIT}件までです。"
+    return None
+
+
+def full_guest_applied_labels(do_box, do_premium):
+    labels = ["コインMAX", "プレイヤーレベルMAX"]
+    if do_box:
+        labels.append("セレクトBOX完売")
+    if do_premium:
+        labels.append("プレミアムBOX完売")
+    return labels
+
+
+def full_guest_plan(do_box, do_premium):
+    """1アカウントに順番にかける処理: (表示名, forge_sync に渡すキー, 値)。"""
+    plan = [("コインMAX", "coin", FULL_GUEST_COIN),
+            ("プレイヤーレベルMAX", "exp", FULL_GUEST_EXP)]
+    if do_box:
+        plan.append(("セレクトBOX完売", "box", DEFAULT_SELECT_BOX_ID))
+    if do_premium:
+        if do_box:
+            # セレクトBOXでコインを使うので、プレミアム分を補充してから引く
+            plan.append(("コイン補充", "coin", PREMIUM_FILL_COINS))
+        plan.append(("プレミアムBOX完売", "gacha_full", DEFAULT_PREMIUM_GACHA_ID))
+    return plan
+
+
+def _first_line(text):
+    s = str(text or "").strip()
+    return s.splitlines()[0] if s else "失敗"
+
+
+def _full_guest_one(proxy, do_box, do_premium):
+    """新規ゲスト1件を作り、全適応して引き継ぎ情報を取る（ブロッキング。executor で呼ぶ）。
+    成功なら {"ok": True, "nid", "npw"}、失敗なら {"ok": False, "step", "error"}。"""
+    proxies = _proxies_dict(proxy)
+    sess, err = tsum_guest.guest_create(proxies)
+    if not sess:
+        return {"ok": False, "step": "ゲスト作成", "error": _first_line(err)}
+    try:
+        f = Forge(userid=sess["userid"], hashv=sess.get("hash", ""), checkval=sess.get("checkval", ""), proxy=proxy)
+        f.get_public_key()
+    except Exception as e:
+        _save_orphan_guest(sess, "(新規作成)")
+        return {"ok": False, "step": "ゲームサーバー接続", "error": type(e).__name__}
+
+    for label, key, value in full_guest_plan(do_box, do_premium):
+        try:
+            result, text = forge_sync(sess=sess, f=f, **{key: value})
+        except Exception:
+            traceback.print_exc()
+            result, text = None, "例外が発生しました"
+        if result is None:
+            # 途中まで進んだアカウントは取り出せるよう orphan に残す（管理者が復旧できる）
+            _save_orphan_guest(sess, "(新規作成)")
+            return {"ok": False, "step": label, "error": _first_line(text)}
+
+    nid = npw = None
+    for _ in range(3):
+        try:
+            nid, npw = tsum_guest.guest_issue_transfer(sess, proxies)
+        except Exception:
+            traceback.print_exc()
+            nid = None
+        if nid:
+            break
+        time.sleep(0.5)
+    if not nid:
+        _save_orphan_guest(sess, "(新規作成)")
+        return {"ok": False, "step": "引き継ぎ発行", "error": "引き継ぎ番号の発行に失敗"}
+    # 送信より先に保存する（送信が失敗してもアカウントを失わないように）
+    _save_guest_transfer(sess, "(新規作成)", nid, npw)
+    try:
+        tsum_guest.mark_pending_done(sess.get("uuid"), nid)
+    except Exception:
+        pass
+    return {"ok": True, "nid": nid, "npw": npw}
+
+
+def full_guest_txt(done_rows, applied, requested):
+    """完了したアカウントの引き継ぎ情報を txt の本文にする。"""
+    lines = [
+        "ツムツム 全適応ゲストアカウント 引き継ぎ情報",
+        f"作成日時: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"適用内容: {' / '.join(applied)}",
+        f"完了: {len(done_rows)}件 / 依頼: {requested}件",
+        "",
+    ]
+    for i, row in enumerate(done_rows, 1):
+        lines += [f"【{i}】", f"引き継ぎ番号: {row['nid']}", f"パスワード: {row['npw']}", ""]
+    return "\n".join(lines)
+
+
+def _full_guest_progress_embed(total, done, failed, state, applied):
+    return discord.Embed(
+        title="全適応ゲスト垢作成",
+        description=(f"適用: {' / '.join(applied)}\n"
+                     f"進行: {done + failed}/{total}件（完了 {done} / 失敗 {failed}）\n"
+                     f"状態: {state}"),
+        color=0x3498db)
+
+
+async def _full_guest_edit(msg, total, done, failed, state, applied):
+    if msg is None:
+        return
+    try:
+        await msg.edit(embed=_full_guest_progress_embed(total, done, failed, state, applied))
+    except Exception as e:
+        _dbg(f"[full_guest] 進行表示の更新に失敗: {type(e).__name__}")
+
+
+async def _run_full_guest_batch(th, user, count, do_box, do_premium):
+    """count 件を順に作り、完了分を txt で送る。"""
+    loop = asyncio.get_running_loop()
+    applied = full_guest_applied_labels(do_box, do_premium)
+    job_id = _job_key(th, user)
+    _job_start(job_id, th, user, {"full_guest": count})
+    progress = None
+    try:
+        progress = await th.send(embed=_full_guest_progress_embed(count, 0, 0, "準備中", applied))
+    except Exception as e:
+        print(f"[full_guest] 進行表示の送信に失敗: {type(e).__name__}")
+
+    done_rows, failed, consec, last_err = [], 0, 0, ""
+    try:
+        for _i in range(count):
+            await _full_guest_edit(progress, count, len(done_rows), failed,
+                                   f"作成中 {_i + 1}/{count}", applied)
+            proxy = await loop.run_in_executor(None, _unique_game_proxy)
+            try:
+                res = await loop.run_in_executor(
+                    None, functools.partial(_full_guest_one, proxy, do_box, do_premium))
+            except Exception as e:
+                traceback.print_exc()
+                res = {"ok": False, "step": "予期しないエラー", "error": type(e).__name__}
+            if res.get("ok"):
+                done_rows.append(res)
+                consec = 0
+            else:
+                failed += 1
+                consec += 1
+                last_err = f"{res.get('step')}（{res.get('error')}）"
+                print(f"[full_guest] {_i + 1}/{count} 失敗: {last_err}", flush=True)
+            if consec >= FULL_GUEST_FAIL_STOP:
+                break
+    finally:
+        _job_end(job_id)
+
+    attempted = len(done_rows) + failed
+    stopped = attempted < count
+    await _full_guest_edit(progress, count, len(done_rows), failed,
+                           "中止（連続失敗のため残りを取りやめ）" if stopped else "完了", applied)
+
+    summary = [f"完了 {len(done_rows)}件 / 依頼 {count}件"]
+    if failed:
+        summary.append(f"失敗 {failed}件（最後の失敗: {last_err}）")
+    if stopped:
+        summary.append(f"連続で{FULL_GUEST_FAIL_STOP}件失敗したため、残り{count - attempted}件は作成しませんでした。")
+
+    if not done_rows:
+        await th.send(embed=notice_embed("完了したアカウントはありませんでした。\n" + "\n".join(summary)))
+        return done_rows
+
+    txt = full_guest_txt(done_rows, applied, count)
+    fname = f"full_guest_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+    # BOM 付き UTF-8 にして、Windows のメモ帳でも日本語が崩れないようにする
+    file = discord.File(io.BytesIO(txt.encode("utf-8-sig")), filename=fname)
+    try:
+        await th.send(
+            embed=discord.Embed(
+                title="全適応ゲスト垢作成が完了しました",
+                description=("\n".join(summary) + "\n\n添付の txt が引き継ぎ情報です。"
+                             "ゲームの『設定 → 引き継ぎ』から使ってください。必ず控えてください。"),
+                color=0x2ecc71),
+            file=file)
+    except Exception as e:
+        print(f"[full_guest] 結果ファイルの送信に失敗: {type(e).__name__}: {str(e)[:150]} "
+              f"(引き継ぎ情報は tsum_guest_transfers.json に保存済み)", flush=True)
+        try:
+            await th.send(embed=notice_embed(
+                "引き継ぎ情報ファイルの送信に失敗しました。オーナーにご連絡ください（記録は保存済みです）。"))
+        except Exception:
+            pass
+    return done_rows
+
+
+class FullGuestChoiceView(discord.ui.View):
+    """「適用する / 適用しない」を聞くボタン。依頼者だけが押せる。"""
+
+    def __init__(self, owner_id, title, detail):
+        super().__init__(timeout=FULL_GUEST_QUESTION_TIMEOUT)
+        self.owner_id = owner_id
+        self.title = title
+        self.detail = detail
+        self.answer = None
+
+    def question_embed(self, answered=None):
+        if answered is None:
+            desc = f"{self.detail}\n\nボタンで選んでください（{FULL_GUEST_QUESTION_TIMEOUT // 60}分以内）。"
+            color = 0x3498db
+        else:
+            desc = f"{self.detail}\n\n回答: **{'適用する' if answered else '適用しない'}**"
+            color = 0x2ecc71
+        return discord.Embed(title=self.title, description=desc, color=color)
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                embed=notice_embed("この依頼の実行者だけが答えられます。"), ephemeral=True)
+            return False
+        return True
+
+    async def _answer(self, interaction: discord.Interaction, value):
+        self.answer = value
+        await interaction.response.edit_message(embed=self.question_embed(value), view=None)
+        self.stop()
+
+    @discord.ui.button(label="適用する", style=discord.ButtonStyle.success)
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._answer(interaction, True)
+
+    @discord.ui.button(label="適用しない", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._answer(interaction, False)
+
+
+async def _ask_full_guest_choice(th, owner_id, title, detail):
+    """ボタンで聞く。True=適用 / False=適用しない / None=時間切れ。"""
+    view = FullGuestChoiceView(owner_id, title, detail)
+    msg = await th.send(embed=view.question_embed(), view=view)
+    await view.wait()
+    if view.answer is None:
+        try:
+            await msg.edit(embed=notice_embed(f"{title}\n時間切れのため中止しました。"), view=None)
+        except Exception:
+            pass
+        return None
+    return view.answer
+
+
+async def run_full_guest_request(interaction: discord.Interaction, count):
+    if interaction.guild is None:
+        try:
+            await interaction.response.send_message(
+                embed=notice_embed("ご注文はサーバー内のチャンネルからお願いします。DMでは受け付けていません。"))
+        except Exception:
+            pass
+        return False
+    await _safe_defer(interaction)
+    th = await open_ticket(interaction, "全適応ゲスト")
+    await interaction.followup.send(f"チケット作成: {ticket_link(th)}", ephemeral=True)
+    await th.send(
+        embed=discord.Embed(
+            title="全適応ゲスト垢作成",
+            description=(f"作成件数: **{count}件**\n"
+                         "適用: コインMAX → プレイヤーレベルMAX（任意でセレクトBOX・プレミアムBOX完売）"),
+            color=0x2fd4ff),
+        view=TicketView(interaction.user.id))
+
+    do_box = await _ask_full_guest_choice(
+        th, interaction.user.id, "セレクトBOX完売の適用",
+        "セレクトBOX完売も適用しますか？")
+    if do_box is None:
+        return False
+    do_premium = await _ask_full_guest_choice(
+        th, interaction.user.id, "プレミアムBOX完売の適用",
+        "プレミアムBOX完売も適用しますか？")
+    if do_premium is None:
+        return False
+
+    await _run_full_guest_batch(th, interaction.user, count, do_box, do_premium)
+    return True
+
+
+class FullGuestCountModal(discord.ui.Modal):
+    def __init__(self, privileged):
+        super().__init__(title="全適応ゲスト垢作成")
+        self.privileged = privileged
+        self.count = discord.ui.TextInput(
+            label="作成件数",
+            placeholder=("1以上の整数" if privileged else f"1〜{FULL_GUEST_GENERAL_LIMIT}の整数"),
+            required=True,
+            max_length=6,
+        )
+        self.add_item(self.count)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = self.count.value.strip()
+        if not re.fullmatch(r"\d+", raw):
+            await interaction.response.send_message(
+                embed=notice_embed("作成件数は整数で入力してください。"), ephemeral=True)
+            return
+        count = int(raw)
+        err = full_guest_limit_error(count, self.privileged)
+        if err:
+            await interaction.response.send_message(embed=notice_embed(err), ephemeral=True)
+            return
+        await run_full_guest_request(interaction, count)
+
+
+class FullGuestPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="全適応ゲスト垢作成", style=discord.ButtonStyle.primary,
+                       custom_id="tsum_full_guest_open")
+    async def open_full_guest(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await deny_unlicensed(interaction):
+            return
+        await interaction.response.send_modal(FullGuestCountModal(is_privileged_user(interaction.user)))
+
+
+def _full_guest_panel_embed():
+    return discord.Embed(
+        title="全適応ゲスト垢作成",
+        description=("新規ゲストアカウントを作成し、次を適用して引き継ぎ情報を発行します。\n\n"
+                     "**適用内容**\n"
+                     "・コインMAX\n"
+                     "・プレイヤーレベルMAX\n"
+                     "・（任意）セレクトBOX完売\n"
+                     "・（任意）プレミアムBOX完売\n\n"
+                     f"**作成件数**\n一度に{FULL_GUEST_GENERAL_LIMIT}件まで\n\n"
+                     "完了したアカウントの引き継ぎ情報は txt ファイルでお送りします。"),
+        color=0x9b59b6)
+
+
 @bot.event
 async def on_ready():
     print(f"[bot] ログイン: {bot.user} (id={bot.user.id})")
@@ -4648,6 +5003,11 @@ async def slash_menu_redisplay(interaction: discord.Interaction):
         remember_panel("menu", await interaction.original_response())
     except Exception as e:
         _dbg(f"[panel] メニューパネルの記録に失敗: {e}")
+
+
+@bot.tree.command(name="全適応パネル設置", description="全適応ゲスト垢作成パネルを設置します")
+async def slash_full_guest_panel(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_full_guest_panel_embed(), view=FullGuestPanelView())
 
 
 @bot.tree.command(name="料金読込", description="bot_config.jsonの料金変更を読み込みます")
